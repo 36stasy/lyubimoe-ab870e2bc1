@@ -17,6 +17,15 @@ async function seal(obj) { const iv = crypto.getRandomValues(new Uint8Array(12))
 async function open(box) { const pt = await s.decrypt({ name: 'AES-GCM', iv: ub64(box.iv) }, key, ub64(box.ct)); return new TextDecoder().decode(pt) }
 async function api(p, opt = {}) { const r = await fetch(URL_ + p, { ...opt, headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + TOKEN, ...(opt.headers || {}) } }); const t = await r.text(); if (!r.ok) throw new Error(p + ' → ' + r.status + ' ' + t.slice(0, 200)); return JSON.parse(t) }
 
+/* проверка перед отправкой: список лежит в зашифрованном документе. Её слова (note, dish, portion, parts) не проверяем */
+const SKIP = new Set(['note', 'dish', 'portion', 'parts', 'src', 'ph', 'id', 'date', 'menu']);
+async function guard(obj) {
+  let list; try { const r = await api('/doc/banned'); if (!r.box) return; list = JSON.parse(await open(r.box)) } catch { return }
+  const ban = new RegExp(list.ban, 'i'), vitc = new RegExp(list.vitc, 'i'), bad = [];
+  const walk = (o, p) => { if (typeof o === 'string') { const a = o.match(ban), b = o.match(vitc); if (a) bad.push(p + ': «' + a[0] + '» она не ест или нельзя'); if (b) bad.push(p + ': лимон и помидор не источник витамина C, советуй киви, апельсин, брокколи; без «в 2–3 раза»') } else if (Array.isArray(o)) o.forEach((x, i) => walk(x, p + '[' + i + ']')); else if (o && typeof o === 'object') for (const k of Object.keys(o)) if (!SKIP.has(k)) walk(o[k], p ? p + '.' + k : k) };
+  walk(obj, ''); if (bad.length) { console.error('⛔ НЕ ОТПРАВЛЕНО. Перепиши эти места и отправь снова (или оставь tip пустым):\n' + bad.join('\n')); process.exit(2) }
+}
+
 const DATA = process.env.TELO_DATA || '/tmp/telo-data'; // вне репозитория: личные данные никогда не попадут в git
 const [cmd, a1, a2] = process.argv.slice(2);
 if (cmd === 'pull') {
@@ -47,16 +56,19 @@ if (cmd === 'pull') {
   console.log(out.length ? out.join('\n') : 'НЕТ ЗАПРОСА');
 } else if (cmd === 'food' && a1) {
   /* разбор еды: {"items":{"pid":{"dish","palms","veg","tip","note"}},"day":{"date","palms","iron","lines":[]}} — дописывается к прошлым */
-  const add = JSON.parse(fs.readFileSync(a1, 'utf8')), addItems = add.items || (add.day ? {} : add);
+  const add = JSON.parse(fs.readFileSync(a1, 'utf8')), addItems = add.items || (add.day ? {} : add); await guard(add);
   let prev = { items: {}, days: {} }; const rf = await api('/advice/food'); if (rf.box) prev = { items: {}, days: {}, ...JSON.parse(await open(rf.box)) };
   for (const [k, v] of Object.entries(addItems)) prev.items[k] = { ...v, at: Date.now() };
   if (add.day && add.day.date) prev.days[add.day.date] = { ...add.day, at: Date.now() };
   const keep = Object.entries(prev.items).sort((a, b) => (b[1].at || 0) - (a[1].at || 0)).slice(0, 300), keepD = Object.entries(prev.days).sort().slice(-30);
   await api('/advice/food', { method: 'POST', body: JSON.stringify({ box: await seal({ at: Date.now(), items: Object.fromEntries(keep), days: Object.fromEntries(keepD) }) }) }); console.log('✓ разбор еды отправлен: фото', Object.keys(addItems).length, add.day ? '+ итог дня' : '');
 } else if (cmd === 'advice' && ['morning', 'week', 'evening'].includes(a1) && a2) {
-  const obj = JSON.parse(fs.readFileSync(a2, 'utf8')); obj.at = Date.now();
+  const obj = JSON.parse(fs.readFileSync(a2, 'utf8')); await guard(obj); obj.at = Date.now();
   await api('/advice/' + a1, { method: 'POST', body: JSON.stringify({ box: await seal(obj) }) }); console.log('✓ отправлено в приложение:', a1);
+} else if (cmd === 'check' && a1) {
+  await guard(JSON.parse(fs.readFileSync(a1, 'utf8'))); console.log('✓ проверка пройдена');
 } else if (cmd === 'notify') {
+  await guard({ title: a1, body: a2 || '' });
   const r = await api('/notify', { method: 'POST', body: JSON.stringify({ title: a1, body: a2 || '' }) }); console.log('✓ уведомлений отправлено:', r.sent);
 } else if (cmd === 'doc' && a1 && a2) {
   await api('/doc/' + a1, { method: 'POST', body: JSON.stringify({ box: await seal(fs.readFileSync(a2, 'utf8')) }) }); console.log('✓ документ обновлён:', a1);
